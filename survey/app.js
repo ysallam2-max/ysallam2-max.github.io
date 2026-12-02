@@ -9,6 +9,8 @@ const CONFIG = {
   CLIENT_ID: "157563967216-td2dqpijp3g0bp3jc652q02vlife61e5.apps.googleusercontent.com",
   // يملؤه المالك من جوجل كلاود: Browser API key مقيّد، بعد تفعيل Google Picker API.
   PICKER_API_KEY: "AIzaSyB4XjExNueyPzLSs7t6vB7Ams4h4tHhSQc",
+  // رقم مشروع جوجل كلاود (الجزء الرقمي من معرّف العميل) — مطلوب لمنح الوصول للملف المختار مع نطاق drive.file.
+  APP_ID: "157563967216",
   SCOPE: "openid email https://www.googleapis.com/auth/drive.file",
   VERSION: "0.41-web",
   OWNER_EMAILS: ["ysallam2@gmail.com"],
@@ -716,6 +718,8 @@ function linkSheet(forcePicker) {
     const picker = new google.picker.PickerBuilder()
       .setOAuthToken(Session.token)
       .setDeveloperKey(CONFIG.PICKER_API_KEY)
+      .setAppId(CONFIG.APP_ID)
+      .setOrigin(location.origin)
       .setLocale("ar")
       .setTitle("اختر شيت أعمال المساحة")
       .addView(view)
@@ -732,7 +736,7 @@ function linkSheet(forcePicker) {
           if (Session.role) msg = "تم التحقق من قراءة الشيت وأعمدته. الحفظ والإرسال متاحان للتسجيلات الجديدة فقط.";
         } catch (x) {
           Session.linked = false; store.del(Session.k("linked"));
-          msg = x instanceof HttpErr ? "تعذر الوصول للشيت. تأكد من صلاحية الحساب." : String(x.message || x);
+          msg = x instanceof HttpErr ? "تعذر الوصول للشيت. تأكد من صلاحية الحساب. (HTTP " + x.code + ")" : String(x.message || x);
           renderLinkStep();
         }
       })
