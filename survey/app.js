@@ -6,9 +6,9 @@
 const CONFIG = {
   SPREADSHEET_ID: "1eeZG9S4nwypYj_2cmT7cyJyGEOA3VO3bePfnBzWdghU",
   // يملؤه المالك: Web OAuth client جديد خاص بصفحة الويب فقط (لا يُعدَّل client التطبيق الحالي).
-  CLIENT_ID: "",
+  CLIENT_ID: "157563967216-td2dqpijp3g0bp3jc652q02vlife61e5.apps.googleusercontent.com",
   // يملؤه المالك من جوجل كلاود: Browser API key مقيّد، بعد تفعيل Google Picker API.
-  PICKER_API_KEY: "",
+  PICKER_API_KEY: "AIzaSyB4XjExNueyPzLSs7t6vB7Ams4h4tHhSQc",
   SCOPE: "openid email https://www.googleapis.com/auth/drive.file",
   VERSION: "0.41-web",
   OWNER_EMAILS: ["ysallam2@gmail.com"],
