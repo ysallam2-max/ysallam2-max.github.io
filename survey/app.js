@@ -12,7 +12,7 @@ const CONFIG = {
   // رقم مشروع جوجل كلاود (الجزء الرقمي من معرّف العميل) — مطلوب لمنح الوصول للملف المختار مع نطاق drive.file.
   APP_ID: "157563967216",
   SCOPE: "openid email https://www.googleapis.com/auth/drive.file",
-  VERSION: "0.41-web",
+  VERSION: "0.43-web",
   OWNER_EMAILS: ["ysallam2@gmail.com"],
   WHATSAPP: "https://wa.me/201030139555",
   USERS_TAB: "المستخدمون",
@@ -132,6 +132,22 @@ function rowMatchesEntry(r, e) {
 }
 function safeCell(s) { s = String(s || ""); return s && "=+-@".includes(s[0]) ? "'" + s : s; }
 
+/** هل هذا الصف في الشيت هو نفس التسجيل المعروض على الشاشة؟ (تاريخ + دقيقة + اسم + مساعد + بند + استشاري + مساعد آخر) */
+function matchesRow(raw, target) {
+  if (!raw) return false;
+  const t = i => String(raw[i] == null ? "" : raw[i]).trim();
+  return cellDate(raw[0]) === target.date && cellTime(raw[1]) === target.time &&
+    t(2) === target.surveyor && t(3) === target.assistant && t(4) === target.work && t(5) === target.consultant && t(6) === target.other;
+}
+
+/** هل هذا التسجيل في طابور المتصفح هو نفس صف الشيت؟ (نفس اليوم والدقيقة والاسم والبند) */
+function sameEntryAsRow(e, r) {
+  const t = new Date(e.deviceTimeIso);
+  if (isNaN(t)) return false;
+  const day = toDay(t), hm = pad2(t.getHours()) + ":" + pad2(t.getMinutes());
+  return day === r.date && hm === r.time && sameName(e.surveyorName, r.surveyor) && String(e.workItem || "").trim() === r.work;
+}
+
 // ============================= المستخدمون والأدوار (Users) =============================
 function parseRole(s) {
   const t = (s || "").trim().toLowerCase();
@@ -242,6 +258,24 @@ const Sheets = {
       safeCell(e.surveyorName), safeCell(e.assistant), safeCell(e.workItem), safeCell(e.consultant), safeCell(e.otherAssistant)];
     await Sheets.call("POST", `${CONFIG.SHEETS_BASE}/${CONFIG.SPREADSHEET_ID}/values/${encodeURIComponent(q(tab) + "!A:G")}:append?valueInputOption=USER_ENTERED&insertDataOption=INSERT_ROWS`, { values: [cells] });
   },
+  /**
+   * تعديل بند صف موجود: قراءة حيّة، مطابقة بالمحتوى، كتابة خلية البند وحدها، ثم قراءة تحقق.
+   * يرفض إن لم يجد الصف أو وجده مكررًا، فلا يمكن لشاشة قديمة أن تكتب على صف آخر.
+   */
+  async updateWork(tab, target, newWork) {
+    const r = await Sheets.call("GET", `${CONFIG.SHEETS_BASE}/${CONFIG.SPREADSHEET_ID}/values/${encodeURIComponent(q(tab) + "!A:G")}?valueRenderOption=UNFORMATTED_VALUE`);
+    const values = r.values || [];
+    const hits = [];
+    for (let i = 1; i < values.length; i++) if (matchesRow(values[i], target)) hits.push(i);
+    if (!hits.length) throw new Error("لم يعد الصف موجودًا في الشيت كما هو. حدّث القائمة وأعد المحاولة.");
+    if (hits.length > 1) throw new Error("الصف مكرر أكثر من مرة في الشيت. عدّله يدويًا من الشيت.");
+    const rowNo = hits[0] + 1;
+    await Sheets.call("PUT", `${CONFIG.SHEETS_BASE}/${CONFIG.SPREADSHEET_ID}/values/${encodeURIComponent(q(tab) + "!E" + rowNo)}?valueInputOption=USER_ENTERED`, { values: [[safeCell(newWork)]] });
+    const back = await Sheets.call("GET", `${CONFIG.SHEETS_BASE}/${CONFIG.SPREADSHEET_ID}/values/${encodeURIComponent(q(tab) + "!E" + rowNo)}`);
+    const got = ((back.values || [[]])[0] || [""])[0] || "";
+    if (String(got).trim() !== String(newWork).trim()) throw new Error("تمت الكتابة لكن التحقق لم يطابق. راجع الشيت قبل إعادة المحاولة.");
+    return rowNo;
+  },
   async alreadyThere(tab, e) {
     const r = await Sheets.call("GET", `${CONFIG.SHEETS_BASE}/${CONFIG.SPREADSHEET_ID}/values/${encodeURIComponent(q(tab) + "!A:G")}?valueRenderOption=UNFORMATTED_VALUE`);
     return (r.values || []).some(row => rowMatchesEntry(row, e));
@@ -335,6 +369,12 @@ const MockApi = {
     if (url.includes(q("Absence"))) return { values: MockApi.leaves };
     if (url.includes(":append")) { if (new URLSearchParams(location.search).has("failappend")) throw new TypeError("Failed to fetch"); MockApi.workRows.push(body.values[0]); return {}; }
     if (url.includes("!A1:G1")) return { values: [CONFIG.WORK_HEADERS] };
+    const em = /!E(\d+)/.exec(url);
+    if (em) {
+      const n = +em[1];
+      if (method === "PUT") { MockApi.workRows[n - 1][4] = body.values[0][0]; return {}; }
+      return { values: [[MockApi.workRows[n - 1][4]]] };
+    }
     if (url.includes("!A:G")) return { values: MockApi.workRows };
     return {};
   },
@@ -393,9 +433,9 @@ function pickerField(id, label, options, value, optional) {
     .concat(options.map(o => `<option value="${esc(o)}" ${o === value ? "selected" : ""}>${esc(o)}</option>`));
   return `<label class="field"><span class="flabel">${esc(label)}</span><select id="${id}">${opts.join("")}</select></label>`;
 }
-function nameField(id, label, value, suggestions) {
+function nameField(id, label, value, suggestions, work) {
   const chips = suggestions.length ? `<div class="chips">${suggestions.map(s => `<button type="button" class="chip" data-for="${id}" data-val="${esc(s)}">${esc(s)}</button>`).join("")}</div>` : "";
-  return `<label class="field"><span class="flabel">${esc(label)}</span><input type="text" id="${id}" value="${esc(value)}" autocomplete="off">${chips}</label>`;
+  return `<label class="field"><span class="flabel${work ? " work" : ""}">${esc(label)}</span><input type="text" id="${id}" value="${esc(value)}" autocomplete="off">${chips}</label>`;
 }
 function bindChips(root) { $$(".chip", root).forEach(c => c.onclick = () => { const i = $("#" + c.dataset.for); if (i) { i.value = c.dataset.val; i.dispatchEvent(new Event("input")); } }); }
 function statTile(v, l, warn) { return `<div class="tile${warn ? " warn" : ""}"><div class="v">${v}</div><div class="l">${esc(l)}</div></div>`; }
@@ -406,13 +446,14 @@ function dateBar(day, canNext) {
     <button class="obtn" id="dNext" ${canNext ? "" : "disabled"}>التالي</button>
     <button class="obtn strong" id="dToday">اليوم</button></div>`;
 }
-function workCard(r, showSurveyor) {
-  const f = (k, v, bold) => `<div class="rfield${bold ? " bold" : ""}"><span class="k">${k}</span><span class="c">:</span><span class="v">${esc(v || (k === "المساح" ? "بدون مساح" : ""))}</span></div>`;
+function workCard(r, showSurveyor, editable, idx) {
+  const f = (k, v, bold, work) => `<div class="rfield${bold ? " bold" : ""}"><span class="k">${k}</span><span class="c">:</span><span class="v${work ? " work" : ""}">${esc(v || (k === "المساح" ? "بدون مساح" : ""))}</span></div>`;
   return `<div class="workcard"><div class="dt">${ltr(r.date + "  " + r.time)}</div>
     ${showSurveyor ? f("المساح", r.surveyor, true) : ""}
-    ${f("البند", r.work)}
+    ${f("البند", r.work, false, true)}
     ${f("المساعد", r.assistant + (r.other ? " + " + r.other : ""))}
-    ${f("الاستشاري", r.consultant)}</div>`;
+    ${f("الاستشاري", r.consultant)}
+    ${editable ? `<div class="cardrow"><button type="button" class="ebtn" data-i="${idx}">تعديل</button></div>` : ""}</div>`;
 }
 function leaveMonthView(name, rows, month, highlight, nav) {
   if (nav === undefined) nav = true;
@@ -483,7 +524,7 @@ function renderForm() {
     <div class="card"><h2 class="card-title">تسجيل جديد</h2>
       ${assistantOptions.length ? pickerField("fAssistant", "اختر المساعد", assistantOptions, d.assistant, false)
         : nameField("fAssistant", "ادخل اسم المساعد", d.assistant, History.suggest(hist("assistant"), d.assistant))}
-      ${nameField("fWork", "ادخل بند الاعمال *", d.work, History.suggest(hist("work"), d.work))}
+      ${nameField("fWork", "ادخل بند الاعمال *", d.work, History.suggest(hist("work"), d.work), true)}
       ${nameField("fConsultant", "ادخل اسم الاستشاري (اختياري)", d.consultant, History.suggest(hist("consultant"), d.consultant))}
       ${assistantOptions.length ? pickerField("fOther", "مساعد آخر (إن وجد)", assistantOptions.filter(a => a !== d.assistant), d.other, true)
         : nameField("fOther", "مساعد آخر (إن وجد)", d.other, History.suggest(hist("assistant"), d.other))}
@@ -555,6 +596,48 @@ function askNameOnce() {
   $("#nameSave").onclick = () => { Session.name = $("#nameInput").value.trim(); store.set(Session.k("name"), Session.name); closeDialog(); render(); };
 }
 
+// ---------- تعديل بند الأعمال ----------
+function editErrText(ex) {
+  if (ex instanceof HttpErr) return ex.code === 403 ? "جوجل رفض التعديل. هذا الحساب يحتاج صلاحية تعديل على الشيت." : "تعذر التعديل: " + String(ex.body || "").slice(0, 160);
+  return (ex && ex.message) ? ex.message : "تعذر التعديل.";
+}
+/** تعديل تسجيل المساح لنفسه في نفس اليوم. تسوية أي نسخة «غير مؤكدة» أولًا حتى لا تتكرر عند الإرسال. */
+async function editRow(target, newWork) {
+  const w = String(newWork || "").trim();
+  if (!w) throw new Error("اكتب بند الأعمال أولًا.");
+  if (target.date !== today()) throw new Error("التعديل متاح لتسجيلات اليوم فقط.");
+  if (!sameName(target.surveyor, Session.name)) throw new Error("يمكنك تعديل تسجيلاتك أنت فقط.");
+  const rowNo = await Sheets.updateWork(Session.tabTitle, target, w);
+  Queue.all().filter(e => e.status === STATUS_UNCERTAIN && sameEntryAsRow(e, target)).forEach(e => Queue.setStatus(e.id, STATUS_SYNCED));
+  store.set(Session.k("lastSyncMs"), Date.now());
+  return rowNo;
+}
+/** مفتاح واحد داخل البطاقة: تعديل ثم حفظ. */
+function bindEditButtons(rows) {
+  $$(".ebtn").forEach(b => {
+    const r = rows[+b.dataset.i]; if (!r) return;
+    b.onclick = async () => {
+      const card = b.closest(".workcard");
+      const val = $(".v.work", card);
+      if (b.dataset.mode !== "edit") {
+        const inp = document.createElement("input");
+        inp.type = "text"; inp.className = "editinput"; inp.value = r.work; inp.setAttribute("aria-label", "بند الأعمال");
+        val.replaceWith(inp); inp.focus(); inp.setSelectionRange(inp.value.length, inp.value.length);
+        b.dataset.mode = "edit"; b.textContent = "حفظ";
+        inp.addEventListener("keydown", ev => { if (ev.key === "Enter") { ev.preventDefault(); b.click(); } });
+      } else {
+        const inp = $(".editinput", card);
+        const w = (inp.value || "").trim();
+        if (!w || w === r.work) { renderRecords(); return; }
+        b.disabled = true; b.textContent = "جارٍ الحفظ...";
+        try { await editRow(r, w); setMsg("تم تعديل بند الأعمال في الشيت."); }
+        catch (ex) { setMsg(editErrText(ex)); }
+        renderRecords();
+      }
+    };
+  });
+}
+
 // ---------- بيان الأعمال ----------
 async function renderRecords() {
   pageState.day = pageState.day || today();
@@ -577,8 +660,11 @@ async function renderRecords() {
     ${error ? `<div class="banner err">${esc(error)}</div>` : ""}
     ${c.pending > 0 ? `<div class="small accent">عندك ${c.pending} تسجيل ينتظر الإرسال. يظهر هنا بعد وصوله لقاعدة البيانات.</div>` : ""}
     ${!error && !mine.length ? `<p class="accent">${onLeave ? "لا توجد تسجيلات. أنت مسجل في إجازة في هذا اليوم." : "لا توجد تسجيلات لك في هذا اليوم."}</p>` : ""}
-    ${mine.map(r => workCard(r, false)).join("")}
+    ${mine.map((r, i) => workCard(r, false, r.date === today(), i)).join("")}
     ${onLeave && m ? `<div class="card" style="margin-top:14px"><h2 class="card-title">إجازاتك في هذه الفترة</h2>${leaveMonthView(Session.name, leaves, m, day, false)}</div>` : ""}`;
+  bindEditButtons(mine);
+  // عرض تجريبي فقط (?mock=1&edit=1): يفتح أول بطاقة في وضع التعديل لالتقاط الشاشة.
+  if (MOCK && new URLSearchParams(location.search).has("edit") && $(".ebtn") && $(".ebtn").dataset.mode !== "edit") $(".ebtn").click();
   bindDateBar(d => { pageState.day = d > today() ? today() : d; renderRecords(); }, canNext, () => { pageState.day = today(); renderRecords(); });
   enablePullToRefresh(renderRecords);
 }
