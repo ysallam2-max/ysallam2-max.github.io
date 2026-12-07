@@ -7,6 +7,7 @@
   --banner-err-bg: #f9dedc; --banner-err-fg: #410e0b;
   --outline: #79747e; --tile-bg: #f4f5f7;
   --chip-bg: #ffffff; --sel-bg: #f3e6c0; --sel-fg: #3b2e08;
+  --work: #0e6b57;
 }
 body.dark {
   --ground: #17171c; --card: #25252d; --border: #34343e; --accent: #e3bf5a;
@@ -16,6 +17,7 @@ body.dark {
   --banner-err-bg: #8c1d18; --banner-err-fg: #f9dedc;
   --outline: #938f99; --tile-bg: #17171c;
   --chip-bg: #25252d; --sel-bg: #4a3a0c; --sel-fg: #f3e6c0;
+  --work: #5fd0a0;
 }
 * { box-sizing: border-box; }
 html, body { margin: 0; padding: 0; }
@@ -121,6 +123,13 @@ button { font-family: inherit; }
 /* Records */
 .workcard { background: var(--card); border: 1px solid var(--border); border-radius: 14px; padding: 12px; }
 .workcard .dt { font-size: 12px; color: var(--accent); direction: ltr; text-align: right; }
+.workcard .rfield .v.work { color: var(--work); font-weight: 700; }
+.flabel.work { color: var(--work); }
+.cardrow { display: flex; justify-content: flex-start; margin-top: 8px; }
+.ebtn { background: var(--accent); color: var(--accent-text); border: 0; border-radius: 999px; padding: 7px 16px; font-size: 13px; font-weight: 700; font-family: inherit; min-height: 38px; cursor: pointer; }
+.ebtn[disabled] { opacity: .6; }
+.workcard input.editinput { width: 100%; margin-top: 4px; background: var(--card); color: var(--work); border: 1px solid var(--border); border-radius: 10px; padding: 8px 10px; font-family: inherit; font-size: 15px; font-weight: 700; }
+.workcard input.editinput:focus { outline: 2px solid var(--accent); outline-offset: -1px; }
 .rfield { display: flex; align-items: flex-start; }
 .rfield .k { width: 84px; flex: none; }
 .rfield .c { width: 12px; flex: none; }
