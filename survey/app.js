@@ -12,7 +12,7 @@ const CONFIG = {
   // رقم مشروع جوجل كلاود (الجزء الرقمي من معرّف العميل) — مطلوب لمنح الوصول للملف المختار مع نطاق drive.file.
   APP_ID: "157563967216",
   SCOPE: "openid email https://www.googleapis.com/auth/drive.file",
-  VERSION: "0.43-web",
+  VERSION: "0.44-web",
   OWNER_EMAILS: ["ysallam2@gmail.com"],
   WHATSAPP: "https://wa.me/201030139555",
   USERS_TAB: "المستخدمون",
@@ -39,8 +39,8 @@ function sameName(a, b) { return (a || "").trim().toLowerCase() === (b || "").tr
 function normEmail(s) { return (s || "").trim().toLowerCase(); }
 const store = {
   get(k, d) { try { const v = localStorage.getItem(k); return v == null ? d : JSON.parse(v); } catch (e) { return d; } },
-  set(k, v) { try { localStorage.setItem(k, JSON.stringify(v)); } catch (e) {} },
-  del(k) { try { localStorage.removeItem(k); } catch (e) {} },
+  set(k, v) { try { localStorage.setItem(k, JSON.stringify(v)); return true; } catch (e) { return false; } },
+  del(k) { try { localStorage.removeItem(k); return true; } catch (e) { return false; } },
 };
 
 // ============================= الرسائل (bannerKindOf) =============================
@@ -302,11 +302,39 @@ const Session = {
 
 // ============================= قائمة الانتظار والمزامنة (SyncLogic) =============================
 const STATUS_PENDING = 0, STATUS_SYNCED = 1, STATUS_UNCERTAIN = 2;
+// مدة الاحتفاظ على المتصفح: 7 أيام للتسجيل المؤكد إرساله فقط.
+const RETENTION_DAYS = 7, DAY_MS = 86400000;
+/** عمر التسجيل بالمللي ثانية. null يعني عمرًا غير معروف (وقت غير صالح). */
+function entryAgeMs(e, nowMs) {
+  let t = typeof e.savedAtMs === "number" ? e.savedAtMs : NaN;
+  if (!isFinite(t)) { const d = new Date(e.deviceTimeIso); t = isNaN(d.getTime()) ? NaN : d.getTime(); }
+  return isFinite(t) ? nowMs - t : null;
+}
+/** المُرسل فقط يُزال بعد 7 أيام. المنتظر وغير المؤكد لا يُزال أبدًا: لا بالعمر ولا بالعدد. */
+function pruneQueue(list, nowMs) {
+  const now = nowMs || Date.now();
+  return (list || []).filter(e => {
+    if (!e || e.status !== STATUS_SYNCED) return true;
+    const age = entryAgeMs(e, now);
+    return age === null || age <= RETENTION_DAYS * DAY_MS;
+  });
+}
 const Queue = {
-  all() { return store.get(Session.k("queue"), []); },
-  save(list) { store.set(Session.k("queue"), list.slice(-200)); },
-  add(entry) { const l = Queue.all(); l.push(entry); Queue.save(l); },
-  setStatus(id, status) { const l = Queue.all(); const e = l.find(x => x.id === id); if (e) { e.status = status; Queue.save(l); } },
+  all() {
+    const raw = store.get(Session.k("queue"), []);
+    const kept = pruneQueue(raw, Date.now());
+    if (kept.length !== (raw || []).length) store.set(Session.k("queue"), kept);
+    return kept;
+  },
+  save(list) { return store.set(Session.k("queue"), pruneQueue(list, Date.now())); },
+  /** true فقط إذا صار التسجيل محفوظًا فعلًا في المتصفح. */
+  add(entry) {
+    const e = Object.assign({}, entry, { savedAtMs: Date.now() });
+    const l = Queue.all(); l.push(e);
+    if (!Queue.save(l)) return false;
+    return Queue.all().some(x => x.id === e.id);
+  },
+  setStatus(id, status) { const l = Queue.all(); const e = l.find(x => x.id === id); if (e) { e.status = status; return Queue.save(l); } return true; },
   counts() { const l = Queue.all(); return { pending: l.filter(e => e.status === STATUS_PENDING).length, sent: l.filter(e => e.status === STATUS_SYNCED).length, uncertain: l.filter(e => e.status === STATUS_UNCERTAIN) }; },
 };
 let syncing = false;
@@ -317,7 +345,7 @@ async function syncNow() {
     let list = Queue.all().filter(e => e.status === STATUS_PENDING);
     for (const e of list) {
       Queue.setStatus(e.id, STATUS_UNCERTAIN); // قبل الإرسال: لا إعادة إرسال صامتة لو ماتت الصفحة
-      renderSyncStatus();
+      renderQueueViews();
       try {
         await Sheets.append(Session.tabTitle, e);
         Queue.setStatus(e.id, STATUS_SYNCED);
@@ -339,7 +367,7 @@ async function syncNow() {
         break;
       }
     }
-  } finally { syncing = false; renderSyncStatus(); updateConn(); }
+  } finally { syncing = false; renderQueueViews(); updateConn(); }
 }
 
 // ============================= بيانات وهمية للاختبار (?mock=1) =============================
@@ -516,26 +544,26 @@ function saveDraft() {
 function renderForm() {
   const assistantOptions = assistantsOf(Session.userRows);
   const d = formValues();
-  const hist = f => History.rank(store.get(Session.k("hist_" + f), []));
   renderHeader();
+  // النموذج من أوله لآخره: الحقول ثم زر الحفظ. لا قوائم ولا اقتراحات في وسطه.
   $("#page").innerHTML = `
     ${bannerHtml(msg)}
     ${connErr && connErr !== msg ? `<div class="banner err">${esc(connErr)}</div>` : ""}
     <div class="card"><h2 class="card-title">تسجيل جديد</h2>
       ${assistantOptions.length ? pickerField("fAssistant", "اختر المساعد", assistantOptions, d.assistant, false)
-        : nameField("fAssistant", "ادخل اسم المساعد", d.assistant, History.suggest(hist("assistant"), d.assistant))}
-      ${nameField("fWork", "ادخل بند الاعمال *", d.work, History.suggest(hist("work"), d.work), true)}
-      ${nameField("fConsultant", "ادخل اسم الاستشاري (اختياري)", d.consultant, History.suggest(hist("consultant"), d.consultant))}
+        : nameField("fAssistant", "ادخل اسم المساعد", d.assistant, [], false)}
+      ${nameField("fWork", "ادخل بند الاعمال *", d.work, [], true)}
+      ${nameField("fConsultant", "ادخل اسم الاستشاري (اختياري)", d.consultant, [], false)}
       ${assistantOptions.length ? pickerField("fOther", "مساعد آخر (إن وجد)", assistantOptions.filter(a => a !== d.assistant), d.other, true)
-        : nameField("fOther", "مساعد آخر (إن وجد)", d.other, History.suggest(hist("assistant"), d.other))}
+        : nameField("fOther", "مساعد آخر (إن وجد)", d.other, [], false)}
       <button class="btn block" id="saveBtn" ${d.work ? "" : "disabled"}>حفظ</button>
     </div>
-    <div class="card" id="syncCard"><h2 class="card-title">حالة الإرسال</h2><div id="syncBody"></div></div>`;
-  bindChips($("#page"));
+    <div class="card" id="syncCard"><h2 class="card-title">حالة الإرسال</h2><div id="syncBody"></div></div>
+    <div class="card" id="recordsCard"><h2 class="card-title">التسجيلات المحفوظة</h2><div id="recordsBody"></div></div>`;
   ["fAssistant", "fWork", "fConsultant", "fOther"].forEach(id => { const i = $("#" + id); if (i) i.addEventListener("input", saveDraft); if (i) i.addEventListener("change", saveDraft); });
   $("#fWork").addEventListener("input", () => { $("#saveBtn").disabled = !$("#fWork").value.trim(); });
   $("#saveBtn").onclick = onSave;
-  renderSyncStatus();
+  renderQueueViews();
 }
 function renderSyncStatus() {
   const host = $("#syncBody"); if (!host) return;
@@ -544,15 +572,48 @@ function renderSyncStatus() {
     <div class="${c.uncertain.length ? "banner err" : ""}" style="${c.uncertain.length ? "" : "color:var(--accent);font-weight:600"}">${esc(queueSummary(c.pending, c.uncertain.length, c.sent))}</div>
     <div class="tiles">${statTile(c.sent, "تم تأكيد إرسالها")}${statTile(c.pending, "تنتظر الإرسال")}${c.uncertain.length ? statTile(c.uncertain.length, "غير مؤكدة", true) : ""}</div>
     <div class="small">${esc(lastSyncText(store.get(Session.k("lastSyncMs"), 0), Date.now()))}</div>
-    <button class="obtn" id="syncBtn" style="width:100%">مزامنة الآن</button>
-    ${c.uncertain.map(u => `<div class="workcard"><div class="dt">${ltr(u.deviceTimeIso.slice(0, 19).replace("T", " "))}</div>
-      <div>المساعد: ${esc(u.assistant)} | البند: ${esc(u.workItem)} | الاستشاري: ${esc(u.consultant)}</div>
-      <button class="btn block" data-usent="${u.id}">الصف موجود في الشيت</button>
-      <button class="obtn" data-uresend="${u.id}" style="width:100%;margin-top:8px">غير موجود، أعد الإرسال</button></div>`).join("")}`;
+    <button class="obtn" id="syncBtn" style="width:100%">مزامنة الآن</button>`;
   $("#syncBtn").onclick = () => { setMsg("تم طلب المزامنة للتسجيلات الجديدة فقط. انتظر تحديث العداد."); syncNow(); };
-  $$("[data-usent]").forEach(b => b.onclick = () => { Queue.setStatus(b.dataset.usent, STATUS_SYNCED); renderSyncStatus(); });
-  $$("[data-uresend]").forEach(b => b.onclick = () => { Queue.setStatus(b.dataset.uresend, STATUS_PENDING); renderSyncStatus(); syncNow(); });
 }
+
+// ---------- قائمة التسجيلات المحفوظة (تحت مفتاح المزامنة، أسفل النموذج) ----------
+const STATUS_TEXT = { 0: "ينتظر الإرسال", 1: "تم تأكيد إرساله", 2: "غير مؤكد" };
+function recStamp(e) {
+  const m = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})/.exec(String(e.deviceTimeIso || ""));
+  if (m) return m[3] + "-" + m[2] + "-" + m[1] + " " + m[4] + ":" + m[5];
+  const t = new Date(e.savedAtMs || 0);
+  return isNaN(t.getTime()) ? "" : pad2(t.getDate()) + "-" + pad2(t.getMonth() + 1) + "-" + t.getFullYear() + " " + pad2(t.getHours()) + ":" + pad2(t.getMinutes());
+}
+function recordRow(e) {
+  const st = e.status === STATUS_SYNCED ? "color:var(--work);font-weight:600" : e.status === STATUS_UNCERTAIN ? "color:var(--banner-err-fg);font-weight:700" : "color:var(--muted)";
+  const fill = (field, value, label) => value ? `<button type="button" class="chip" data-for="${field}" data-val="${esc(value)}">${esc(label)}</button>` : "";
+  return `<div class="workcard" style="margin-top:8px">
+    <div class="dt">${ltr(recStamp(e))}</div>
+    <div class="rfield bold"><span class="k">البند</span><span class="c">:</span><span class="v work">${esc(e.workItem)}</span></div>
+    ${e.assistant || e.otherAssistant ? `<div class="rfield"><span class="k">المساعد</span><span class="c">:</span><span class="v">${esc(e.assistant || "بدون مساعد")}${e.otherAssistant ? " + " + esc(e.otherAssistant) : ""}</span></div>` : ""}
+    ${e.consultant ? `<div class="rfield"><span class="k">الاستشاري</span><span class="c">:</span><span class="v">${esc(e.consultant)}</span></div>` : ""}
+    <div class="small" style="margin-top:6px;${st}">${esc(STATUS_TEXT[e.status] || "")}</div>
+    <div class="cardrow">${fill("fWork", e.workItem, "استخدم البند")}${fill("fConsultant", e.consultant, "استخدم الاستشاري")}</div>
+    ${e.status === STATUS_UNCERTAIN ? `<button class="btn block" data-usent="${e.id}">الصف موجود في الشيت</button>
+      <button class="obtn" data-uresend="${e.id}" style="width:100%;margin-top:8px">غير موجود، أعد الإرسال</button>` : ""}
+  </div>`;
+}
+function renderRecordsList() {
+  const host = $("#recordsBody"); if (!host) return;
+  const list = Queue.all().slice().sort((a, b) => (b.savedAtMs || 0) - (a.savedAtMs || 0) || String(b.deviceTimeIso || "").localeCompare(String(a.deviceTimeIso || "")));
+  const hist = f => History.suggest(store.get(Session.k("hist_" + f), []), "", 6);
+  const sug = (id, label, values) => values.length ? `<div style="margin-top:10px"><div class="flabel">${esc(label)}</div><div class="chips">${values.map(v => `<button type="button" class="chip" data-for="${id}" data-val="${esc(v)}">${esc(v)}</button>`).join("")}</div></div>` : "";
+  host.innerHTML = `
+    <div class="small">تُحفظ التسجيلات المؤكد إرسالها ${RETENTION_DAYS} أيام على المتصفح ثم تُزال من الجهاز، وتبقى في الشيت. التسجيلات التي تنتظر الإرسال أو غير المؤكدة لا تُحذف أبدًا.</div>
+    ${list.length ? list.map(recordRow).join("") : `<div class="accent" style="margin:10px 0">لا توجد تسجيلات محفوظة على هذا الجهاز.</div>`}
+    ${sug("fWork", "اقتراحات بند الأعمال", hist("work"))}
+    ${sug("fConsultant", "اقتراحات الاستشاري", hist("consultant"))}
+    ${assistantsOf(Session.userRows).length ? "" : sug("fAssistant", "اقتراحات المساعد", hist("assistant"))}`;
+  bindChips(host);
+  $$("[data-usent]", host).forEach(b => b.onclick = () => { Queue.setStatus(b.dataset.usent, STATUS_SYNCED); renderQueueViews(); });
+  $$("[data-uresend]", host).forEach(b => b.onclick = () => { Queue.setStatus(b.dataset.uresend, STATUS_PENDING); renderQueueViews(); syncNow(); });
+}
+function renderQueueViews() { renderSyncStatus(); renderRecordsList(); }
 async function onSave() {
   if (saving) return;
   const assistant = $("#fAssistant").value.trim(), work = $("#fWork").value.trim(), consultant = $("#fConsultant").value.trim(), other = $("#fOther").value.trim();
@@ -563,17 +624,22 @@ async function onSave() {
       const nw = new Date();
       const localIso = nw.getFullYear() + "-" + pad2(nw.getMonth() + 1) + "-" + pad2(nw.getDate()) + "T" + pad2(nw.getHours()) + ":" + pad2(nw.getMinutes()) + ":" + pad2(nw.getSeconds());
       const entry = { id: "live-" + crypto.randomUUID(), surveyorName: Session.name, email: Session.email, assistant, workItem: work, consultant, otherAssistant: other, deviceTimeIso: localIso, status: STATUS_PENDING };
-      Queue.add(entry);
+      if (!Queue.add(entry)) {
+        // فشل الحفظ في المتصفح: لا رسالة نجاح، ولا مسح للمسودة، ولا مزامنة.
+        msg = "تعذر الحفظ على المتصفح. التسجيل لم يُحفظ. مساحة التخزين ممتلئة أو الحفظ ممنوع. حرّر مساحة أو اسمح للموقع بالتخزين ثم اضغط «حفظ» مرة أخرى.";
+        setMsg(msg);
+        return;
+      }
       store.del(Session.k("draft"));
       const now = Date.now();
       store.set(Session.k("hist_assistant"), History.record(History.record(store.get(Session.k("hist_assistant"), []), assistant, now), other, now));
       store.set(Session.k("hist_consultant"), History.record(store.get(Session.k("hist_consultant"), []), consultant, now));
       store.set(Session.k("hist_work"), History.record(store.get(Session.k("hist_work"), []), work, now));
-      msg = "تم حفظ التسجيل على الهاتف. حالة الإرسال محدثة أسفل النموذج.";
+      msg = "تم حفظ التسجيل على الهاتف. التسجيل ظاهر في قائمة التسجيلات المحفوظة أسفل النموذج.";
       renderForm();
       window.scrollTo({ top: 0, behavior: "smooth" });
       syncNow();
-    } catch (x) { setMsg("تعذر الحفظ على الهاتف. البيانات لم تُحفظ."); }
+    } catch (x) { setMsg("تعذر الحفظ على المتصفح. التسجيل لم يُحفظ."); }
     finally { saving = false; }
   };
   if (!assistant) {
@@ -707,7 +773,7 @@ const HELP_SURVEYOR = [
     "مفاتيح التاريخ: «السابق» و«التالي» يتحركان يومًا يومًا، والتاريخ في المنتصف يفتح التقويم، و«اليوم» (بحدود أوضح) يعيدك لليوم الحالي."]],
   ["تسجيل عمل جديد", [
     "1. اختر المساعد من القائمة. إن لم يوجد مساعد اترك الخانة فارغة.",
-    "2. اكتب بند الأعمال. هذه الخانة الوحيدة الإلزامية، وتظهر لك اقتراحات سريعة من أعمالك السابقة.",
+    "2. اكتب بند الأعمال. هذه الخانة الوحيدة الإلزامية. اقتراحات أعمالك السابقة في قائمة التسجيلات المحفوظة أسفل النموذج، واضغط على الاقتراح فيملأ الخانة.",
     "3. اسم الاستشاري اختياري. «مساعد آخر» اختياري أيضًا.",
     "4. اضغط «حفظ». إن لم تختر مساعدًا سيسألك البرنامج: «هل أنت متأكد أن الأعمال المذكورة كانت بدون مساعد؟». «نعم» تحفظ، و«لا» تعيدك لاختيار المساعد دون مسح ما كتبته.",
     "بعد الحفظ تظهر رسالة «تم حفظ التسجيل».",
@@ -724,6 +790,7 @@ const HELP_SURVEYOR = [
   ["ماذا يحدث بعد الحفظ", [
     "يُحفظ التسجيل أولًا على جهازك، ثم يُرسل إلى قاعدة البيانات تلقائيًا.",
     "أسفل النموذج عدّادان: تسجيلات تم تأكيد إرسالها، وتسجيلات تنتظر الإرسال.",
+    "تحت عدّادي الإرسال قائمة التسجيلات المحفوظة على الجهاز: البند وتاريخه وحالته، ومنها تستخدم بندًا سابقًا بضغطة.",
     "اضغط «حفظ» مرة واحدة فقط لكل عمل. الضغط المتكرر يسجل العمل أكثر من مرة."]],
   ["عند انقطاع الإنترنت", [
     "يمكنك الاستمرار في التسجيل. كل تسجيل يُحفظ على الجهاز ويظهر في خانة «تنتظر الإرسال».",
@@ -735,7 +802,8 @@ const HELP_SURVEYOR = [
     "إن استمرت المشكلة، تأكد أن حسابك مضاف لدى المسؤول وأن لديك صلاحية على قاعدة البيانات، ثم تواصل معنا."]],
   ["تسجيل غير مؤكد", [
     "إذا انقطع الاتصال لحظة الإرسال قد لا يعرف البرنامج هل وصل التسجيل. سيعرضه لك كتسجيل «غير مؤكد».",
-    "لا يحذف البرنامج أي تسجيل بنفسه، ولا يعيد إرسال غير المؤكد تلقائيًا حتى لا يتكرر الصف."]],
+    "لا يحذف البرنامج أي تسجيل ينتظر الإرسال أو غير مؤكد، مهما كان عمره، ولا يعيد إرسال غير المؤكد تلقائيًا حتى لا يتكرر الصف.",
+    "التسجيل المؤكد إرساله فقط يُزال من الجهاز بعد 7 أيام من حفظه، ويبقى موجودًا في الشيت."]],
 ];
 function renderHelp() {
   renderHeader();
