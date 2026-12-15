@@ -21,7 +21,7 @@ const CONFIG = {
   LEAVE_HEADERS: ["التاريخ", "الاسم", "الوظيفة", "السبب", "المشرف", "ملاحظات"],
   SHEETS_BASE: "https://sheets.googleapis.com/v4/spreadsheets",
 };
-const MOCK = new URLSearchParams(location.search).has("mock");
+const MOCK = true; // The preview never uses live Google services.
 const TEST_BUILD = true;
 /** هل الجهاز متصل؟ في وضع الاختبار يمكن محاكاة الانقطاع بـ ?offline=1. */
 function isOnline() {
@@ -147,7 +147,7 @@ function sameEntryKey(row, e) {
 function safeCell(s) {
   s = String(s == null ? "" : s); if (!s) return s;
   const t = s.trim();
-  const risky = /^[=+\-@.$%(]/.test(t) || /^[0-9\u0660-\u0669\u06F0-\u06F9]/.test(t) || /^(true|false)$/i.test(t);
+  const risky = /^['=+\-@.$%(]/.test(t) || /^[0-9\u0660-\u0669\u06F0-\u06F9]/.test(t) || /^(true|false)$/i.test(t);
   return risky ? "'" + s : s;
 }
 
@@ -155,9 +155,8 @@ function safeCell(s) {
 function matchesRow(raw, target) {
   if (!raw) return false;
   const t = i => String(raw[i] == null ? "" : raw[i]).trim();
-  // البند نفسه لا يدخل في المطابقة: هو الخلية التي نعدّلها، وقد يكون تحوّل إلى رقم أو تاريخ في الشيت.
   return cellDate(raw[0]) === target.date && cellTime(raw[1]) === target.time &&
-    t(2) === target.surveyor && t(3) === target.assistant && t(5) === target.consultant && t(6) === target.other;
+    t(2) === target.surveyor && t(3) === target.assistant && t(4) === target.work && t(5) === target.consultant && t(6) === target.other;
 }
 
 /** هل هذا التسجيل في طابور المتصفح هو نفس صف الشيت؟ (نفس اليوم والدقيقة والاسم والبند) */
@@ -233,7 +232,7 @@ class HttpErr extends Error { constructor(code, body) { super("HTTP " + code); t
 function q(tab) { return "'" + tab.replace(/'/g, "''") + "'"; }
 
 class TokenErr extends Error { constructor(kind) { super("TOKEN " + kind); this.kind = kind; } }
-const CALL_TIMEOUT_MS = MOCK ? 5000 : 30000;
+const CALL_TIMEOUT_MS = 30000;
 
 const Sheets = {
   async call(method, url, body) {
@@ -322,7 +321,7 @@ const TOKEN_TIMEOUT_MS = MOCK ? 4000 : 25000;
 const Session = {
   token: null, tokenExpiresAt: 0, email: "", role: null, name: "", userRows: null,
   tabTitle: null, linked: false, tokenClient: null, _refresh: null, _settle: null,
-  k: suffix => "slw." + normEmail(Session.email) + "." + suffix,
+  k: suffix => "slw-test." + normEmail(Session.email) + "." + suffix,
   setToken(r) {
     Session.token = r.access_token;
     Session.tokenExpiresAt = Date.now() + (Number(r.expires_in) || 3600) * 1000 - 120000;
@@ -452,7 +451,10 @@ async function resolveUncertain(fromTap) {
     if (!Session.tokenFresh()) { if (!fromTap) return null; await Session.refreshToken(); }
     const rows = await Sheets.readRawRows(Session.tabTitle);
     let n = 0;
-    for (const e of list) if (rows.some(r => sameEntryKey(r, e))) { Queue.setStatus(e.id, STATUS_SYNCED); n++; }
+    for (const e of list) {
+      const others = Queue.all().filter(x => x.id !== e.id && sameEntryKey([cellDate(e.deviceTimeIso.slice(0, 10)), e.deviceTimeIso.slice(11), e.surveyorName], x));
+      if (!others.length && rows.filter(r => sameEntryKey(r, e)).length === 1 && Queue.setStatus(e.id, STATUS_SYNCED)) n++;
+    }
     if (n) store.set(Session.k("lastSyncMs"), Date.now());
     return n;
   } catch (x) { return null; }
@@ -502,7 +504,7 @@ const MockApi = {
     if (url.includes(":append")) {
       if (qs.has("expired") && !MockApi.refreshed) throw new HttpErr(401, "expired");
       if (qs.has("failappend")) throw new TypeError("Failed to fetch");
-      MockApi.workRows.push(body.values[0]);
+      MockApi.workRows.push(body.values[0].map((v, i) => i >= 2 && v.startsWith("'" ) ? v.slice(1) : v));
       if (qs.has("dropappend")) throw new TypeError("Failed to fetch"); // الصف وصل والرد ضاع
       return {};
     }
@@ -510,7 +512,7 @@ const MockApi = {
     const em = /!E(\d+)/.exec(url);
     if (em) {
       const n = +em[1];
-      if (method === "PUT") { MockApi.workRows[n - 1][4] = body.values[0][0]; return {}; }
+      if (method === "PUT") { const v = body.values[0][0]; MockApi.workRows[n - 1][4] = v.startsWith("'") ? v.slice(1) : v; return {}; }
       return { values: [[MockApi.workRows[n - 1][4]]] };
     }
     if (url.includes("!A:G")) return { values: MockApi.workRows };
@@ -559,7 +561,7 @@ function renderHeader() {
   }
   updateConn();
 }
-function setDark(on) { document.body.classList.toggle("dark", on); store.set("slw.dark", on); }
+function setDark(on) { document.body.classList.toggle("dark", on); store.set("slw-test.dark", on); }
 
 function dialog(html) { $("#dialogHost").innerHTML = `<div class="dlg-back"><div class="dlg">${html}</div></div>`; }
 function closeDialog() { $("#dialogHost").innerHTML = ""; }
@@ -695,7 +697,7 @@ function renderSyncStatus(force) {
     const n = await resolveUncertain(true);
     setMsg(n === null ? "تعذر فحص الشيت الآن. تحقق من الاتصال وأعد المحاولة."
       : n > 0 ? "تم تأكيد " + n + " تسجيل موجود في الشيت."
-      : "لم يُعثر على التسجيل في الشيت. إن كنت متأكدًا فاضغط «غير موجود، أعد الإرسال».");
+      : "لم يتم تأكيد التسجيل. افحص الشيت يدويًا قبل إعادة الإرسال.");
   };
 }
 
@@ -1071,14 +1073,14 @@ if (TEST_BUILD) {
   const bar = document.createElement("div");
   bar.id = "testBar";
   bar.style.cssText = "position:sticky;top:0;z-index:9999;background:#b00020;color:#fff;font:600 13px/1.6 system-ui,sans-serif;text-align:center;padding:4px 8px";
-  bar.textContent = "نسخة اختبار " + CONFIG.VERSION + " — لا تستخدمها لتسجيل عمل حقيقي";
+  bar.textContent = "نسخة اختبار " + CONFIG.VERSION + " | بيانات وهمية فقط";
   document.body.prepend(bar);
 }
 // مستمع واحد لكل الصفحة، لا واحد في كل رسم.
 document.addEventListener("click", ev => {
   if (!ev.target.closest(".menuwrap")) { const m = $("#menu"); if (m) m.hidden = true; }
 });
-document.body.classList.toggle("dark", store.get("slw.dark", false));
+document.body.classList.toggle("dark", store.get("slw-test.dark", false));
 if (new URLSearchParams(location.search).has("dark")) setDark(true);
 if (MOCK) {
   Session.email = "surveyor1@gmail.com"; Session.linked = true;
