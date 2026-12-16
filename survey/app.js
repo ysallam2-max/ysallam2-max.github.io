@@ -12,7 +12,7 @@ const CONFIG = {
   // رقم مشروع جوجل كلاود (الجزء الرقمي من معرّف العميل) — مطلوب لمنح الوصول للملف المختار مع نطاق drive.file.
   APP_ID: "157563967216",
   SCOPE: "openid email https://www.googleapis.com/auth/drive.file",
-  VERSION: "0.44-web",
+  VERSION: "0.46-web",
   OWNER_EMAILS: ["ysallam2@gmail.com"],
   WHATSAPP: "https://wa.me/201030139555",
   USERS_TAB: "المستخدمون",
@@ -22,6 +22,8 @@ const CONFIG = {
   SHEETS_BASE: "https://sheets.googleapis.com/v4/spreadsheets",
 };
 const MOCK = new URLSearchParams(location.search).has("mock");
+/** هل الجهاز متصل؟ */
+function isOnline() { return navigator.onLine !== false; }
 
 // ============================= أدوات عامة =============================
 const $ = (s, r) => (r || document).querySelector(s);
@@ -44,7 +46,7 @@ const store = {
 };
 
 // ============================= الرسائل (bannerKindOf) =============================
-const ERROR_MARKERS = ["تعذر", "لم ", "رفض", "انتهت", "لا يوجد", "غير ", "فشل", "خطأ", "يلزم", "تنبيه", "عندك", "يطلب الانتظار", "أعد ", "ممنوع"];
+const ERROR_MARKERS = ["تعذر", "لم ", "رفض", "انتهت", "لا يوجد", "غير ", "فشل", "خطأ", "يلزم", "تنبيه", "عندك", "يطلب الانتظار", "أعد ", "ممنوع", "مكرر", "لم يطابق"];
 function bannerKindOf(msg) {
   if (msg.startsWith("تم")) return "ok";
   if (msg.startsWith("جارٍ") || msg.startsWith("معاينة")) return "info";
@@ -123,14 +125,27 @@ function serialsOf(iso) {
   const timeSerial = (d.getHours() * 3600 + d.getMinutes() * 60 + d.getSeconds()) / 86400;
   return [dateSerial, timeSerial];
 }
-function rowMatchesEntry(r, e) {
-  const [d, tm] = serialsOf(e.deviceTimeIso);
-  const num = i => typeof r[i] === "number" ? r[i] : NaN;
-  const txt = i => String(r[i] == null ? "" : r[i]);
-  return Math.abs(num(0) - d) < 0.5 && Math.abs(num(1) - tm) < 1e-6 &&
-    txt(2) === e.surveyorName && txt(3) === e.assistant && txt(4) === e.workItem && txt(5) === e.consultant && txt(6) === e.otherAssistant;
+/** ثواني اليوم من خلية وقت: رقم متسلسل من جوجل أو نص "HH:MM" أو "HH:MM:SS". -1 يعني غير معروف. */
+function cellSecs(v) {
+  if (typeof v === "number") return Math.round(v * 86400) % 86400;
+  const m = /^(\d{1,2}):(\d{2})(?::(\d{2}))?/.exec(String(v == null ? "" : v).trim());
+  return m ? (+m[1]) * 3600 + (+m[2]) * 60 + (+(m[3] || 0)) : -1;
 }
-function safeCell(s) { s = String(s || ""); return s && "=+-@".includes(s[0]) ? "'" + s : s; }
+/** نفس التسجيل؟ التاريخ + الوقت بالثانية + اسم المساح فقط (أعمدة A و B و C لا يحوّلها جوجل).
+ *  لا نطابق على بند العمل لأنه قد يُخزَّن رقمًا أو تاريخًا، وهذا ما كان يعطي «غير موجود» خطأً فيتكرر الصف. */
+function sameEntryKey(row, e) {
+  const t = new Date(e.deviceTimeIso); if (isNaN(t)) return false;
+  const secs = t.getHours() * 3600 + t.getMinutes() * 60 + t.getSeconds();
+  return cellDate(row[0]) === toDay(t) && cellSecs(row[1]) === secs &&
+    sameName(String(row[2] == null ? "" : row[2]), e.surveyorName);
+}
+/** يمنع جوجل من تحويل النص إلى رقم أو تاريخ أو منطقي أو معادلة. البادئة ' لا تُخزَّن في الخلية نفسها. */
+function safeCell(s) {
+  s = String(s == null ? "" : s); if (!s) return s;
+  const t = s.trim();
+  const risky = /^['=+\-@.$%(]/.test(t) || /^[0-9\u0660-\u0669\u06F0-\u06F9]/.test(t) || /^(true|false)$/i.test(t);
+  return risky ? "'" + s : s;
+}
 
 /** هل هذا الصف في الشيت هو نفس التسجيل المعروض على الشاشة؟ (تاريخ + دقيقة + اسم + مساعد + بند + استشاري + مساعد آخر) */
 function matchesRow(raw, target) {
@@ -212,18 +227,31 @@ function lastSyncText(lastMs, nowMs) {
 class HttpErr extends Error { constructor(code, body) { super("HTTP " + code); this.code = code; this.body = body; } }
 function q(tab) { return "'" + tab.replace(/'/g, "''") + "'"; }
 
+class TokenErr extends Error { constructor(kind) { super("TOKEN " + kind); this.kind = kind; } }
+const CALL_TIMEOUT_MS = 30000;
+
 const Sheets = {
   async call(method, url, body) {
-    if (MOCK) return MockApi.call(method, url, body);
-    let res = await fetch(url, {
-      method,
-      headers: { "Authorization": "Bearer " + Session.token, "Content-Type": "application/json" },
-      body: body ? JSON.stringify(body) : undefined,
-    });
-    if (res.status === 401) { await Session.refreshToken(); res = await fetch(url, { method, headers: { "Authorization": "Bearer " + Session.token, "Content-Type": "application/json" }, body: body ? JSON.stringify(body) : undefined }); }
-    const text = await res.text();
-    if (!res.ok) throw new HttpErr(res.status, text);
-    return text ? JSON.parse(text) : {};
+    const attempt = async () => {
+      if (MOCK) return MockApi.call(method, url, body);
+      const ctl = new AbortController(), timer = setTimeout(() => ctl.abort(), CALL_TIMEOUT_MS);
+      try {
+        const res = await fetch(url, {
+          method, signal: ctl.signal,
+          headers: { "Authorization": "Bearer " + Session.token, "Content-Type": "application/json" },
+          body: body ? JSON.stringify(body) : undefined,
+        });
+        const text = await res.text();
+        if (!res.ok) throw new HttpErr(res.status, text);
+        return text ? JSON.parse(text) : {};
+      } finally { clearTimeout(timer); }
+    };
+    try { return await attempt(); }
+    catch (e) {
+      // 401 يعني أن جوجل رفضت الطلب قبل تنفيذه، فإعادة المحاولة بعد تجديد الجلسة آمنة.
+      if (e instanceof HttpErr && e.code === 401) { await Session.refreshToken(); return await attempt(); }
+      throw e;
+    }
   },
   async targetTabTitle() {
     const r = await Sheets.call("GET", `${CONFIG.SHEETS_BASE}/${CONFIG.SPREADSHEET_ID}?fields=sheets.properties`);
@@ -271,32 +299,59 @@ const Sheets = {
     if (hits.length > 1) throw new Error("الصف مكرر أكثر من مرة في الشيت. عدّله يدويًا من الشيت.");
     const rowNo = hits[0] + 1;
     await Sheets.call("PUT", `${CONFIG.SHEETS_BASE}/${CONFIG.SPREADSHEET_ID}/values/${encodeURIComponent(q(tab) + "!E" + rowNo)}?valueInputOption=USER_ENTERED`, { values: [[safeCell(newWork)]] });
-    const back = await Sheets.call("GET", `${CONFIG.SHEETS_BASE}/${CONFIG.SPREADSHEET_ID}/values/${encodeURIComponent(q(tab) + "!E" + rowNo)}`);
+    const back = await Sheets.call("GET", `${CONFIG.SHEETS_BASE}/${CONFIG.SPREADSHEET_ID}/values/${encodeURIComponent(q(tab) + "!E" + rowNo)}?valueRenderOption=UNFORMATTED_VALUE`);
     const got = ((back.values || [[]])[0] || [""])[0] || "";
-    if (String(got).trim() !== String(newWork).trim()) throw new Error("تمت الكتابة لكن التحقق لم يطابق. راجع الشيت قبل إعادة المحاولة.");
+    // لا تبدأ الرسالة بـ«تم» حتى يظهر البانر أحمر: الكتابة تمت لكن التحقق لم يطابق.
+    if (String(got).trim() !== String(newWork).trim()) throw new Error("الكتابة تمت لكن التحقق لم يطابق. راجع الشيت قبل إعادة المحاولة.");
     return rowNo;
   },
-  async alreadyThere(tab, e) {
+  async readRawRows(tab) {
     const r = await Sheets.call("GET", `${CONFIG.SHEETS_BASE}/${CONFIG.SPREADSHEET_ID}/values/${encodeURIComponent(q(tab) + "!A:G")}?valueRenderOption=UNFORMATTED_VALUE`);
-    return (r.values || []).some(row => rowMatchesEntry(row, e));
+    return (r.values || []).slice(1);
   },
+  async alreadyThere(tab, e) { return (await Sheets.readRawRows(tab)).some(row => sameEntryKey(row, e)); },
 };
 
 // ============================= الجلسة والدخول =============================
+const TOKEN_TIMEOUT_MS = MOCK ? 4000 : 25000;
 const Session = {
-  token: null, email: "", role: null, name: "", userRows: null,
-  tabTitle: null, linked: false, tokenClient: null,
+  token: null, tokenExpiresAt: 0, email: "", role: null, name: "", userRows: null,
+  tabTitle: null, linked: false, tokenClient: null, _refresh: null, _settle: null,
   k: suffix => "slw." + normEmail(Session.email) + "." + suffix,
-  async refreshToken() {
-    return new Promise((res, rej) => {
+  setToken(r) {
+    Session.token = r.access_token;
+    Session.tokenExpiresAt = Date.now() + (Number(r.expires_in) || 3600) * 1000 - 120000;
+  },
+  tokenFresh() { return !!Session.token && Date.now() < Session.tokenExpiresAt; },
+  /** تُنادى من error_callback في عميل جوجل: لا تترك الوعد معلقًا أبدًا. */
+  onTokenError(err) {
+    const kind = (err && err.type) || "unknown";
+    if (Session._settle) Session._settle.fail(kind);
+    else if (!Session.token) { msg = "لم يتم تأكيد حساب جوجل."; renderGate(); }
+  },
+  refreshToken() {
+    if (Session._refresh) return Session._refresh;
+    const p = new Promise((res, rej) => {
+      let timer = null;
+      const finish = (ok, kind) => {
+        clearTimeout(timer); Session._settle = null;
+        if (ok) res(); else rej(new TokenErr(kind));
+      };
+      timer = setTimeout(() => finish(false, "timeout"), TOKEN_TIMEOUT_MS);
+      Session._settle = { fail: kind => finish(false, kind) };
       try {
+        if (!Session.tokenClient) throw new Error("no client");
         Session.tokenClient.callback = r => {
-          if (r && r.access_token) { Session.token = r.access_token; res(); }
-          else rej(new Error("انتهت صلاحية الجلسة. سجّل الدخول مرة أخرى."));
+          if (r && r.access_token) { Session.setToken(r); finish(true); }
+          else finish(false, (r && r.error) || "denied");
         };
         Session.tokenClient.requestAccessToken({ prompt: "" });
-      } catch (e) { rej(e); }
+      } catch (e) { finish(false, "exception"); }
     });
+    Session._refresh = p;
+    const clear = () => { if (Session._refresh === p) Session._refresh = null; };
+    p.then(clear, clear);
+    return p;
   },
 };
 
@@ -334,17 +389,26 @@ const Queue = {
     if (!Queue.save(l)) return false;
     return Queue.all().some(x => x.id === e.id);
   },
-  setStatus(id, status) { const l = Queue.all(); const e = l.find(x => x.id === id); if (e) { e.status = status; return Queue.save(l); } return true; },
+  setStatus(id, status) { const l = Queue.all(); const e = l.find(x => x.id === id); if (!e) return false; e.status = status; return Queue.save(l); },
   counts() { const l = Queue.all(); return { pending: l.filter(e => e.status === STATUS_PENDING).length, sent: l.filter(e => e.status === STATUS_SYNCED).length, uncertain: l.filter(e => e.status === STATUS_UNCERTAIN) }; },
 };
-let syncing = false;
-async function syncNow() {
-  if (syncing) return;
+let syncing = false, resolving = false;
+async function syncNow(fromTap) {
+  if (syncing) { if (fromTap) setMsg("جارٍ المزامنة. انتظر لحظة."); return; }
   syncing = true;
   try {
-    let list = Queue.all().filter(e => e.status === STATUS_PENDING);
+    const list = Queue.all().filter(e => e.status === STATUS_PENDING);
     for (const e of list) {
-      Queue.setStatus(e.id, STATUS_UNCERTAIN); // قبل الإرسال: لا إعادة إرسال صامتة لو ماتت الصفحة
+      // تسجيل لم يخرج من الهاتف يبقى «ينتظر الإرسال»، ولا يصير «غير مؤكد».
+      if (!isOnline()) { connErr = "لا يوجد اتصال بالإنترنت. التسجيلات محفوظة وتنتظر الإرسال."; break; }
+      if (!Session.tabTitle) { connErr = "لم يكتمل ربط الشيت بعد. اضغط «إعادة الاتصال»."; break; }
+      if (!Session.tokenFresh()) {
+        if (!fromTap) { connErr = "انتهت جلسة جوجل. اضغط «مزامنة الآن» لتجديدها."; break; }
+        try { await Session.refreshToken(); }
+        catch (x) { connErr = "انتهت جلسة جوجل. اضغط «إعادة الاتصال»."; break; }
+      }
+      // من هنا قد يخرج الطلب فعلًا: نعلّمه «غير مؤكد» قبل الإرسال حتى لو ماتت الصفحة.
+      if (!Queue.setStatus(e.id, STATUS_UNCERTAIN)) { connErr = "تعذر الحفظ على المتصفح. لم يُرسل التسجيل."; break; }
       renderQueueViews();
       try {
         await Sheets.append(Session.tabTitle, e);
@@ -352,25 +416,61 @@ async function syncNow() {
         store.set(Session.k("lastSyncMs"), Date.now());
         connErr = "";
       } catch (ex) {
+        if (ex instanceof TokenErr) { // 401 ثم فشل التجديد: جوجل لم تكتب شيئًا
+          Queue.setStatus(e.id, STATUS_PENDING);
+          connErr = "انتهت جلسة جوجل. اضغط «إعادة الاتصال».";
+          break;
+        }
         if (ex instanceof HttpErr && ex.code >= 400 && ex.code < 500 && ex.code !== 408) {
           Queue.setStatus(e.id, STATUS_PENDING);
           setMsg(ex.code === 403 ? "جوجل رفض الكتابة. هذا الحساب يحتاج صلاحية تعديل على الشيت." : "تعذر الإرسال: " + (ex.body || "").slice(0, 160));
           if (ex.code === 401 || ex.code === 403) connErr = "تعذر الاتصال في آخر محاولة";
           break;
         }
-        let found = null;
-        try { found = await Sheets.alreadyThere(Session.tabTitle, e); } catch (x) { found = null; }
-        if (found === true) { Queue.setStatus(e.id, STATUS_SYNCED); store.set(Session.k("lastSyncMs"), Date.now()); }
-        else if (found === null) Queue.setStatus(e.id, STATUS_UNCERTAIN);
-        // found === false: يبقى غير مؤكد، لا يُعاد تلقائيًا
-        connErr = "تعذر الاتصال في آخر محاولة";
+        connErr = "تعذر الاتصال في آخر محاولة"; // غموض حقيقي: يبقى «غير مؤكد» ويفحصه resolveUncertain
         break;
       }
     }
   } finally { syncing = false; renderQueueViews(); updateConn(); }
+  resolveUncertain(false);
+}
+
+/** يؤكد فقط: ما وُجد في الشيت يصير «تم تأكيد إرساله». لا يرسل شيئًا ولا يعيد تسجيلًا للانتظار.
+ *  يرجع عدد المؤكَّد، أو null إن لم يستطع الفحص. */
+async function resolveUncertain(fromTap) {
+  if (resolving || syncing) return null;
+  const list = Queue.all().filter(e => e.status === STATUS_UNCERTAIN);
+  if (!list.length) return 0;
+  if (!isOnline() || !Session.tabTitle) return null;
+  resolving = true;
+  try {
+    if (!Session.tokenFresh()) { if (!fromTap) return null; await Session.refreshToken(); }
+    const rows = await Sheets.readRawRows(Session.tabTitle);
+    let n = 0;
+    for (const e of list) {
+      const others = Queue.all().filter(x => x.id !== e.id && sameEntryKey([cellDate(e.deviceTimeIso.slice(0, 10)), e.deviceTimeIso.slice(11), e.surveyorName], x));
+      if (!others.length && rows.filter(r => sameEntryKey(r, e)).length === 1 && Queue.setStatus(e.id, STATUS_SYNCED)) n++;
+    }
+    if (n) store.set(Session.k("lastSyncMs"), Date.now());
+    return n;
+  } catch (x) { return null; }
+  finally { resolving = false; renderQueueViews(); }
 }
 
 // ============================= بيانات وهمية للاختبار (?mock=1) =============================
+/** عميل جوجل وهمي لاختبار مسارات الجلسة: ?tokenfail و?tokenhang. */
+const MockTokenClient = {
+  callback: null,
+  requestAccessToken() {
+    const qs = new URLSearchParams(location.search);
+    if (qs.has("tokenhang")) return; // لا يرد أبدًا: يختبر مهلة التجديد
+    setTimeout(() => {
+      if (qs.has("tokenfail")) Session.onTokenError({ type: "popup_failed_to_open" });
+      else { MockApi.refreshed = true; if (MockTokenClient.callback) MockTokenClient.callback({ access_token: "mock", expires_in: 3600 }); }
+    }, 300);
+  },
+};
+
 const MockApi = {
   users: [["البريد", "الصلاحية", "الاسم", "الحالة", "تاريخ التعيين", "رقم الهاتف"],
     ["surveyor1@gmail.com", "مساح", "أحمد محمود", "فعال", "", ""],
@@ -392,15 +492,23 @@ const MockApi = {
     MockApi.init();
     await new Promise(r => setTimeout(r, 120));
     url = decodeURIComponent(url);
+    const qs = new URLSearchParams(location.search);
+    if (qs.has("failread") && method === "GET" && url.includes("!A:G")) throw new TypeError("Failed to fetch");
     if (url.includes("?fields=sheets.properties")) return { sheets: [{ properties: { sheetId: 0, title: "Site surveying daily report" } }] };
     if (url.includes(q("المستخدمون"))) return { values: MockApi.users };
     if (url.includes(q("Absence"))) return { values: MockApi.leaves };
-    if (url.includes(":append")) { if (new URLSearchParams(location.search).has("failappend")) throw new TypeError("Failed to fetch"); MockApi.workRows.push(body.values[0]); return {}; }
+    if (url.includes(":append")) {
+      if (qs.has("expired") && !MockApi.refreshed) throw new HttpErr(401, "expired");
+      if (qs.has("failappend")) throw new TypeError("Failed to fetch");
+      MockApi.workRows.push(body.values[0].map((v, i) => i >= 2 && v.startsWith("'" ) ? v.slice(1) : v));
+      if (qs.has("dropappend")) throw new TypeError("Failed to fetch"); // الصف وصل والرد ضاع
+      return {};
+    }
     if (url.includes("!A1:G1")) return { values: [CONFIG.WORK_HEADERS] };
     const em = /!E(\d+)/.exec(url);
     if (em) {
       const n = +em[1];
-      if (method === "PUT") { MockApi.workRows[n - 1][4] = body.values[0][0]; return {}; }
+      if (method === "PUT") { const v = body.values[0][0]; MockApi.workRows[n - 1][4] = v.startsWith("'") ? v.slice(1) : v; return {}; }
       return { values: [[MockApi.workRows[n - 1][4]]] };
     }
     if (url.includes("!A:G")) return { values: MockApi.workRows };
@@ -445,8 +553,7 @@ function renderHeader() {
   const mb = $("#menuBtn");
   if (mb) {
     mb.onclick = () => { $("#menu").hidden = !$("#menu").hidden; };
-    document.addEventListener("click", ev => { if (!ev.target.closest(".menuwrap")) { const m = $("#menu"); if (m) m.hidden = true; } });
-    $$("#menu button").forEach(b => b.onclick = () => { page = b.dataset.page; pageState = {}; render(); });
+    $$("#menu button").forEach(b => b.onclick = () => { msg = ""; page = b.dataset.page; pageState = {}; render(); });
   }
   updateConn();
 }
@@ -565,15 +672,29 @@ function renderForm() {
   $("#saveBtn").onclick = onSave;
   renderQueueViews();
 }
-function renderSyncStatus() {
+function renderSyncStatus(force) {
   const host = $("#syncBody"); if (!host) return;
   const c = Queue.counts();
+  const last = store.get(Session.k("lastSyncMs"), 0);
+  // لا نعيد رسم البطاقة (وأزرارها) كل 5 ثوانٍ إلا إذا تغيّر شيء فعلًا، حتى لا يضيع ضغط إصبع.
+  const sig = JSON.stringify([c.sent, c.pending, c.uncertain.map(u => u.id), lastSyncText(last, Date.now())]);
+  if (!force && host.dataset.sig === sig) return;
+  host.dataset.sig = sig;
   host.innerHTML = `
     <div class="${c.uncertain.length ? "banner err" : ""}" style="${c.uncertain.length ? "" : "color:var(--accent);font-weight:600"}">${esc(queueSummary(c.pending, c.uncertain.length, c.sent))}</div>
     <div class="tiles">${statTile(c.sent, "تم تأكيد إرسالها")}${statTile(c.pending, "تنتظر الإرسال")}${c.uncertain.length ? statTile(c.uncertain.length, "غير مؤكدة", true) : ""}</div>
-    <div class="small">${esc(lastSyncText(store.get(Session.k("lastSyncMs"), 0), Date.now()))}</div>
-    <button class="obtn" id="syncBtn" style="width:100%">مزامنة الآن</button>`;
-  $("#syncBtn").onclick = () => { setMsg("تم طلب المزامنة للتسجيلات الجديدة فقط. انتظر تحديث العداد."); syncNow(); };
+    <div class="small">${esc(lastSyncText(last, Date.now()))}</div>
+    <button class="obtn" id="syncBtn" style="width:100%">مزامنة الآن</button>
+    ${c.uncertain.length ? `<button class="obtn" id="checkBtn" style="width:100%;margin-top:8px">افحص الشيت الآن</button>` : ""}`;
+  $("#syncBtn").onclick = () => { setMsg("تم طلب المزامنة للتسجيلات الجديدة فقط. انتظر تحديث العداد."); syncNow(true); };
+  const cb = $("#checkBtn");
+  if (cb) cb.onclick = async () => {
+    setMsg("جارٍ فحص الشيت...");
+    const n = await resolveUncertain(true);
+    setMsg(n === null ? "تعذر فحص الشيت الآن. تحقق من الاتصال وأعد المحاولة."
+      : n > 0 ? "تم تأكيد " + n + " تسجيل موجود في الشيت."
+      : "لم يتم تأكيد التسجيل. افحص الشيت يدويًا قبل إعادة الإرسال.");
+  };
 }
 
 // ---------- قائمة التسجيلات المحفوظة (تحت مفتاح المزامنة، أسفل النموذج) ----------
@@ -611,7 +732,7 @@ function renderRecordsList() {
     ${assistantsOf(Session.userRows).length ? "" : sug("fAssistant", "اقتراحات المساعد", hist("assistant"))}`;
   bindChips(host);
   $$("[data-usent]", host).forEach(b => b.onclick = () => { Queue.setStatus(b.dataset.usent, STATUS_SYNCED); renderQueueViews(); });
-  $$("[data-uresend]", host).forEach(b => b.onclick = () => { Queue.setStatus(b.dataset.uresend, STATUS_PENDING); renderQueueViews(); syncNow(); });
+  $$("[data-uresend]", host).forEach(b => b.onclick = () => { Queue.setStatus(b.dataset.uresend, STATUS_PENDING); renderQueueViews(); syncNow(true); });
 }
 function renderQueueViews() { renderSyncStatus(); renderRecordsList(); }
 async function onSave() {
@@ -638,7 +759,7 @@ async function onSave() {
       msg = "تم حفظ التسجيل على الهاتف. التسجيل ظاهر في قائمة التسجيلات المحفوظة أسفل النموذج.";
       renderForm();
       window.scrollTo({ top: 0, behavior: "smooth" });
-      syncNow();
+      syncNow(true); // داخل نفس الضغطة: نافذة تجديد جلسة جوجل تُفتح بإيماءة مستخدم
     } catch (x) { setMsg("تعذر الحفظ على المتصفح. التسجيل لم يُحفظ."); }
     finally { saving = false; }
   };
@@ -723,6 +844,7 @@ async function renderRecords() {
   const m = LeavePeriod.of(day);
   $("#page").innerHTML = `
     ${dateBar(day, canNext)}
+    ${bannerHtml(msg)}
     ${error ? `<div class="banner err">${esc(error)}</div>` : ""}
     ${c.pending > 0 ? `<div class="small accent">عندك ${c.pending} تسجيل ينتظر الإرسال. يظهر هنا بعد وصوله لقاعدة البيانات.</div>` : ""}
     ${!error && !mine.length ? `<p class="accent">${onLeave ? "لا توجد تسجيلات. أنت مسجل في إجازة في هذا اليوم." : "لا توجد تسجيلات لك في هذا اليوم."}</p>` : ""}
@@ -837,14 +959,15 @@ function enablePullToRefresh(reload) {
 
 // ============================= الدخول والربط =============================
 function signIn() {
-  if (MOCK) { Session.email = "surveyor1@gmail.com"; Session.token = "mock"; afterSignIn(); return; }
+  if (MOCK) { Session.email = "surveyor1@gmail.com"; Session.setToken({ access_token: "mock", expires_in: 3600 }); afterSignIn(); return; }
   if (!CONFIG.CLIENT_ID) { msg = "تعذر تسجيل الدخول: إعدادات المالك غير مكتملة بعد (معرّف عميل الويب)."; renderGate(); return; }
   msg = "";
   Session.tokenClient = google.accounts.oauth2.initTokenClient({
     client_id: CONFIG.CLIENT_ID, scope: CONFIG.SCOPE,
+    error_callback: err => Session.onTokenError(err),
     callback: async r => {
       if (!r || !r.access_token) { msg = "لم يتم تأكيد حساب جوجل."; renderGate(); return; }
-      Session.token = r.access_token;
+      Session.setToken(r);
       try {
         const u = await (await fetch("https://openidconnect.googleapis.com/v1/userinfo", { headers: { Authorization: "Bearer " + Session.token } })).json();
         Session.email = normEmail(u.email || "");
@@ -942,10 +1065,17 @@ function render() {
 }
 window.addEventListener("online", () => { if (Session.role === "SURVEYOR") syncNow(); });
 setInterval(() => { if (page === "FORM" && Session.role === "SURVEYOR") renderSyncStatus(); }, 5000);
+// مستمع واحد لكل الصفحة، لا واحد في كل رسم.
+document.addEventListener("click", ev => {
+  if (!ev.target.closest(".menuwrap")) { const m = $("#menu"); if (m) m.hidden = true; }
+});
 document.body.classList.toggle("dark", store.get("slw.dark", false));
 if (new URLSearchParams(location.search).has("dark")) setDark(true);
 if (MOCK) {
-  Session.email = "surveyor1@gmail.com"; Session.token = "mock"; Session.linked = true;
+  Session.email = "surveyor1@gmail.com"; Session.linked = true;
+  Session.tokenClient = MockTokenClient;
+  Session.setToken({ access_token: "mock", expires_in: 3600 });
+  if (new URLSearchParams(location.search).has("stale")) Session.tokenExpiresAt = 0;
   store.set(Session.k("linked"), true);
   (async () => {
     await verifyRole();
